@@ -4,17 +4,18 @@ import asyncio
 import secrets
 from contextlib import asynccontextmanager
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from decimal import Decimal
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 from council import config, gemini, google, store, voice, whatsapp, actions  # noqa: E402
 from council.moderator import run_session  # noqa: E402
+from council.swiggy_auth import router as swiggy_router, token_for as swiggy_token_for  # noqa: E402
 from council.watcher import check_watches  # noqa: E402
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -26,15 +27,18 @@ SHOWCASE = {"Neel": 12000, "Pranav": 9000, "Vignesh": 10000}
 async def lifespan(app):
     scheduler.add_job(check_watches, "interval", minutes=config.WATCH_INTERVAL_MIN)
     scheduler.start()
-    print("\n  The Council is running:  http://localhost:8000\n")
+    print(f"\n  The Council is running:  {config.APP_BASE_URL}\n")
     for name, on in status_flags().items():
         print(f"  [{'on' if on else '--'}] {name}")
     print()
+    greeting_task = asyncio.create_task(asyncio.to_thread(voice.warm_greeting))
     yield
+    greeting_task.cancel()
     scheduler.shutdown()
 
 
 app = FastAPI(title="The Council", lifespan=lifespan)
+app.include_router(swiggy_router)
 app.add_middleware(SessionMiddleware, secret_key=config.SESSION_SECRET, same_site="lax", max_age=14 * 24 * 3600)
 if STATIC.exists():
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -106,10 +110,12 @@ def showcase(body: Showcase, request: Request):
 @app.get("/api/me")
 def me(request: Request):
     u = store.get_user(email_of(request))
+    swiggy_ok = bool(swiggy_token_for(request.session.get("swiggy_grant", "")))
     if not u:
-        return {"user": None, "google": google.enabled()}
+        return {"user": None, "google": google.enabled(), "swiggy": swiggy_ok}
     return {"user": {"name": u["name"], "email": u["email"], "budget": u["budget"],
-                     "google": bool(u["tokens"].get("access_token")), "demo": u["email"].endswith("@showcase.council")},
+                     "google": bool(u["tokens"].get("access_token")), "demo": u["email"].endswith("@showcase.council"),
+                     "swiggy": swiggy_ok},
             "plans": store.list_plans(u["email"]), "spend": store.month_spent()[0],
             "phone": bool(store.recent_health(1) or store.month_spent()[1]), "flags": status_flags()}
 
@@ -167,7 +173,7 @@ def packed(result: dict, sid: int) -> dict:
 @app.post("/api/ask")
 async def api_ask(body: Ask, request: Request):
     e = email_of(request)
-    result = await run_session(body.question, email=e)
+    result = await run_session(body.question, email=e, swiggy_grant=request.session.get("swiggy_grant", ""))
     sid = store.save_session(result, e)
     if result["status"] == "watching":
         circle = list(config.recipients().keys())
@@ -185,7 +191,8 @@ async def api_recheck(body: SessionRef, request: Request):
     old = store.get_session(body.session_id)
     if not old:
         raise HTTPException(404)
-    result = await run_session(old["question"], recheck=True, email=email_of(request))
+    result = await run_session(old["question"], recheck=True, email=email_of(request),
+                               swiggy_grant=request.session.get("swiggy_grant", ""))
     sid = store.save_session(result, email_of(request))
     out = packed(result, sid)
     if result["status"] == "decided" and old.get("status") == "watching":
@@ -239,21 +246,37 @@ async def api_undo(action_id: int, request: Request):
 
 # ---------------- voice (ElevenLabs) ----------------
 class Speak(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=600)
     who: str = "aros"
+
+
+class VoiceLine(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    speaker: str
+
+
+@app.get("/voice/config")
+async def voice_config():
+    try:
+        return await asyncio.to_thread(voice.voice_config)
+    except voice.VoiceError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
+@app.post("/voice/speak")
+async def voice_speak(body: VoiceLine):
+    try:
+        path = await asyncio.to_thread(voice.cached_audio, body.text, body.speaker)
+    except voice.VoiceError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    except OSError:
+        raise HTTPException(503, "Voice cache unavailable.") from None
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @app.post("/api/tts")
 async def api_tts(body: Speak):
-    if not voice.enabled():
-        raise HTTPException(503, "ElevenLabs not configured")
-    try:
-        audio = await asyncio.to_thread(voice.tts, body.text, body.who)
-    except Exception as ex:
-        detail = getattr(getattr(ex, "response", None), "text", "") or str(ex)
-        print("[elevenlabs] voice failed:", detail[:300])
-        raise HTTPException(502, detail[:300])
-    return Response(audio, media_type="audio/mpeg")
+    return await voice_speak(VoiceLine(text=body.text, speaker="family" if body.who == "friends" else body.who))
 
 
 @app.post("/api/stt")
@@ -372,7 +395,8 @@ async def check_now():
 @app.post("/session")
 async def session(body: Ask, request: Request):
     """Original MVP endpoint (kept for scripts): full raw result."""
-    result = await run_session(body.question, email=email_of(request))
+    result = await run_session(body.question, email=email_of(request),
+                               swiggy_grant=request.session.get("swiggy_grant", ""))
     sid = store.save_session(result, email_of(request))
     if result["status"] == "watching":
         store.add_watch(sid, body.question, body.phone, email_of(request))
@@ -381,4 +405,4 @@ async def session(body: Ask, request: Request):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("app:app", host="0.0.0.0", port=config.LOCAL_PORT, reload=False)
